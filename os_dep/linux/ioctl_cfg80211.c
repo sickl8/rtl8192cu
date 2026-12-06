@@ -577,9 +577,20 @@ int rtw_cfg80211_check_bss(_adapter *padapter)
 	bss = cfg80211_get_bss(padapter->rtw_wdev->wiphy, notify_channel,
 			pnetwork->MacAddress, pnetwork->Ssid.Ssid,
 			pnetwork->Ssid.SsidLength,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 1, 0)
+			IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+#else
 			WLAN_CAPABILITY_ESS, WLAN_CAPABILITY_ESS);
+#endif
 
-	return 	(bss!=NULL);
+	if (!bss)
+		return _FALSE;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 9, 0)
+	cfg80211_put_bss(padapter->rtw_wdev->wiphy, bss);
+#else
+	cfg80211_put_bss(bss);
+#endif
+	return _TRUE;
 }
 
 void rtw_cfg80211_indicate_connect(_adapter *padapter)
@@ -634,6 +645,24 @@ void rtw_cfg80211_indicate_connect(_adapter *padapter)
 		#endif
 
 		DBG_871X("%s call cfg80211_roamed\n", __FUNCTION__);
+		#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)
+		{
+			struct cfg80211_roam_info roam_info = {
+			#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+				.links[0].channel = notify_channel,
+				.links[0].bssid = cur_network->network.MacAddress,
+			#else
+				.channel = notify_channel,
+				.bssid = cur_network->network.MacAddress,
+			#endif
+				.req_ie = pmlmepriv->assoc_req+sizeof(struct rtw_ieee80211_hdr_3addr)+2,
+				.req_ie_len = pmlmepriv->assoc_req_len-sizeof(struct rtw_ieee80211_hdr_3addr)-2,
+				.resp_ie = pmlmepriv->assoc_rsp+sizeof(struct rtw_ieee80211_hdr_3addr)+6,
+				.resp_ie_len = pmlmepriv->assoc_rsp_len-sizeof(struct rtw_ieee80211_hdr_3addr)-6,
+			};
+			cfg80211_roamed(padapter->pnetdev, &roam_info, GFP_ATOMIC);
+		}
+		#else
 		cfg80211_roamed(padapter->pnetdev
 			#if LINUX_VERSION_CODE > KERNEL_VERSION(2, 6, 39) || defined(COMPAT_KERNEL_RELEASE)
 			, notify_channel
@@ -644,18 +673,17 @@ void rtw_cfg80211_indicate_connect(_adapter *padapter)
 			, pmlmepriv->assoc_rsp+sizeof(struct rtw_ieee80211_hdr_3addr)+6
 			, pmlmepriv->assoc_rsp_len-sizeof(struct rtw_ieee80211_hdr_3addr)-6
 			, GFP_ATOMIC);
+		#endif
 	}
 	else 
 	#endif
 	{
-		DBG_8192C("pwdev->sme_state(b)=%d\n", pwdev->sme_state);
 		cfg80211_connect_result(padapter->pnetdev, cur_network->network.MacAddress
 			, pmlmepriv->assoc_req+sizeof(struct rtw_ieee80211_hdr_3addr)+2
 			, pmlmepriv->assoc_req_len-sizeof(struct rtw_ieee80211_hdr_3addr)-2
 			, pmlmepriv->assoc_rsp+sizeof(struct rtw_ieee80211_hdr_3addr)+6
 			, pmlmepriv->assoc_rsp_len-sizeof(struct rtw_ieee80211_hdr_3addr)-6
 			, WLAN_STATUS_SUCCESS, GFP_ATOMIC);
-		DBG_8192C("pwdev->sme_state(a)=%d\n", pwdev->sme_state);
 	}
 }
 
@@ -698,6 +726,22 @@ void rtw_cfg80211_indicate_disconnect(_adapter *padapter)
 #endif //CONFIG_P2P
 
 	if (!padapter->mlmepriv.not_indic_disco) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 11, 0)
+		/* sme_state is gone: ask cfg80211 itself; _FW_LINKED is already clear after a failed roam */
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+		if (pwdev->connected)
+	#else
+		if (pwdev->current_bss)
+	#endif
+			cfg80211_disconnected(padapter->pnetdev, 0, NULL, 0
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 2, 0)
+				, true
+	#endif
+				, GFP_ATOMIC);
+		else
+			cfg80211_connect_result(padapter->pnetdev, NULL, NULL, 0, NULL, 0,
+				WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_ATOMIC);
+#else
 		DBG_8192C("pwdev->sme_state(b)=%d\n", pwdev->sme_state);
 
 		if(pwdev->sme_state==CFG80211_SME_CONNECTING)
@@ -709,6 +753,7 @@ void rtw_cfg80211_indicate_disconnect(_adapter *padapter)
 			//DBG_8192C("pwdev->sme_state=%d\n", pwdev->sme_state);
 
 		DBG_8192C("pwdev->sme_state(a)=%d\n", pwdev->sme_state);
+#endif
 	}
 }
  	
@@ -1340,6 +1385,9 @@ exit:
 }
 
 static int cfg80211_rtw_add_key(struct wiphy *wiphy, struct net_device *ndev,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,1,0)
+				int link_id,
+#endif
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,37)) || defined(COMPAT_KERNEL_RELEASE)
 				u8 key_index, bool pairwise, const u8 *mac_addr,
 #else	// (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,37))
@@ -1351,8 +1399,8 @@ static int cfg80211_rtw_add_key(struct wiphy *wiphy, struct net_device *ndev,
 	u32 param_len;
 	struct ieee_param *param = NULL;	
 	int ret=0;
-	struct wireless_dev *rtw_wdev = wiphy_to_wdev(wiphy);
-	_adapter *padapter = wiphy_to_adapter(wiphy);
+	struct wireless_dev *rtw_wdev = ndev->ieee80211_ptr;
+	_adapter *padapter = rtw_netdev_priv(ndev);
 	struct mlme_priv *pmlmepriv = &padapter->mlmepriv;
 	
 	DBG_871X(FUNC_NDEV_FMT" adding key for %pM\n", FUNC_NDEV_ARG(ndev), mac_addr);
@@ -1453,6 +1501,9 @@ static int cfg80211_rtw_add_key(struct wiphy *wiphy, struct net_device *ndev,
 }
 
 static int cfg80211_rtw_get_key(struct wiphy *wiphy, struct net_device *ndev,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,1,0)
+				int link_id,
+#endif
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,37)) || defined(COMPAT_KERNEL_RELEASE)
 				u8 key_index, bool pairwise, const u8 *mac_addr,
 #else	// (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,37))
@@ -1486,6 +1537,9 @@ static int cfg80211_rtw_get_key(struct wiphy *wiphy, struct net_device *ndev,
 }
 
 static int cfg80211_rtw_del_key(struct wiphy *wiphy, struct net_device *ndev,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,1,0)
+				int link_id,
+#endif
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,37)) || defined(COMPAT_KERNEL_RELEASE)
 				u8 key_index, bool pairwise, const u8 *mac_addr)
 #else	// (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,37))
@@ -1507,7 +1561,11 @@ static int cfg80211_rtw_del_key(struct wiphy *wiphy, struct net_device *ndev,
 }
 
 static int cfg80211_rtw_set_default_key(struct wiphy *wiphy,
-	struct net_device *ndev, u8 key_index
+	struct net_device *ndev,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,1,0)
+	int link_id,
+#endif
+	u8 key_index
 	#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,38)) || defined(COMPAT_KERNEL_RELEASE)
 	, bool unicast, bool multicast
 	#endif
@@ -1549,10 +1607,15 @@ static int cfg80211_rtw_set_default_key(struct wiphy *wiphy,
 
 static int cfg80211_rtw_get_station(struct wiphy *wiphy,
 				    struct net_device *ndev,
-				    u8 *mac, struct station_info *sinfo)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3,16,0)
+				    const u8 *mac,
+#else
+				    u8 *mac,
+#endif
+				    struct station_info *sinfo)
 {
 	int ret = 0;
-	_adapter *padapter = wiphy_to_adapter(wiphy);
+	_adapter *padapter = rtw_netdev_priv(ndev);
 	struct mlme_priv *pmlmepriv = &padapter->mlmepriv;
 	struct sta_info *psta = NULL;
 	struct sta_priv *pstapriv = &padapter->stapriv;
@@ -1589,16 +1652,32 @@ static int cfg80211_rtw_get_station(struct wiphy *wiphy,
 			goto exit;
 		}
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,0,0)
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
+#else
 		sinfo->filled |= STATION_INFO_SIGNAL;
+#endif
 		sinfo->signal = translate_percentage_to_dbm(padapter->recvpriv.signal_strength);
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,0,0)
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+#else
 		sinfo->filled |= STATION_INFO_TX_BITRATE;
+#endif
 		sinfo->txrate.legacy = rtw_get_cur_max_rate(padapter);
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,0,0)
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
+#else
 		sinfo->filled |= STATION_INFO_RX_PACKETS;
+#endif
 		sinfo->rx_packets = sta_rx_data_pkts(psta);
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,0,0)
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
+#else
 		sinfo->filled |= STATION_INFO_TX_PACKETS;
+#endif
 		sinfo->tx_packets = psta->sta_stats.tx_pkts;
 
 	}
@@ -1641,14 +1720,18 @@ enum nl80211_iftype {
 */
 static int cfg80211_rtw_change_iface(struct wiphy *wiphy,
 				     struct net_device *ndev,
-				     enum nl80211_iftype type, u32 *flags,
+				     enum nl80211_iftype type,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4,12,0)
+				     u32 *flags,
+#endif
 				     struct vif_params *params)
 {
 	enum nl80211_iftype old_type;
 	NDIS_802_11_NETWORK_INFRASTRUCTURE networkType ;
-	_adapter *padapter = wiphy_to_adapter(wiphy);
+	/* the ndev's adapter: if2 shares the primary's wiphy (a monitor ndev's priv is the primary) */
+	_adapter *padapter = (_adapter *)rtw_netdev_priv(ndev);
 	struct mlme_ext_priv	*pmlmeext = &(padapter->mlmeextpriv);
-	struct wireless_dev *rtw_wdev = wiphy_to_wdev(wiphy);
+	struct wireless_dev *rtw_wdev = padapter->rtw_wdev;
 	struct mlme_priv *pmlmepriv = &padapter->mlmepriv;
 	_irqL irqL;
 	_queue *queue = &pmlmepriv->scanned_queue;
@@ -1768,11 +1851,35 @@ exit:
 	return ret;
 }
 
-void rtw_cfg80211_indicate_scan_done(struct rtw_wdev_priv *pwdev_priv, bool aborted)
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+/* a group iface added as P2P_GO/P2P_CLIENT never gets change_virtual_intf: apply its iftype to if2 now */
+static int rtw_cfg80211_if2_sync_mode(struct wiphy *wiphy, struct net_device *ndev, int state)
 {
+	_adapter *padapter = (_adapter *)rtw_netdev_priv(ndev);
+
+	if (padapter->adapter_type != SECONDARY_ADAPTER || check_fwstate(&padapter->mlmepriv, state) == _TRUE)
+		return 0;
+
+	return cfg80211_rtw_change_iface(wiphy, ndev, ndev->ieee80211_ptr->iftype,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4,12,0)
+		NULL,
+#endif
+		NULL);
+}
+#endif
+
+void rtw_cfg80211_indicate_scan_done(_adapter *adapter, bool aborted)
+{
+	struct rtw_wdev_priv *pwdev_priv = wdev_to_priv(adapter->rtw_wdev);
 	_irqL	irqL;
 
 	_enter_critical_bh(&pwdev_priv->scan_req_lock, &irqL);
+#if defined(CONFIG_RTW_P2P_GROUP_IFACE) && (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 6, 0))
+	/* scan_request is shared by both adapters: only the one that started it completes it */
+	if (pwdev_priv->scan_request != NULL && pwdev_priv->scan_request->wdev != adapter->rtw_wdev)
+		DBG_871X(FUNC_ADPT_FMT" scan req belongs to another iface\n", FUNC_ADPT_ARG(adapter));
+	else
+#endif
 	if(pwdev_priv->scan_request != NULL)
 	{
 		//struct cfg80211_scan_request *scan_request = pwdev_priv->scan_request;
@@ -1858,7 +1965,7 @@ void rtw_cfg80211_surveydone_event_callback(_adapter *padapter)
 	_exit_critical_bh(&(pmlmepriv->scanned_queue.lock), &irqL);
 	
 	//call this after other things have been done
-	rtw_cfg80211_indicate_scan_done(wdev_to_priv(padapter->rtw_wdev), _FALSE);
+	rtw_cfg80211_indicate_scan_done(padapter, _FALSE);
 }
 
 static int rtw_cfg80211_set_probe_req_wpsp2pie(_adapter *padapter, char *buf, int len)
@@ -1980,6 +2087,13 @@ static int rtw_cfg80211_set_probe_req_wpsp2pie(_adapter *padapter, char *buf, in
 	
 }
 
+/* adapter behind a wdev/ndev op argument (if2 shares the primary's wiphy); expands only the arg the kernel passes */
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 6, 0))
+#define rtw_wdev_op_adapter(wdev, ndev) ((_adapter *)rtw_netdev_priv((wdev)->netdev))
+#else
+#define rtw_wdev_op_adapter(wdev, ndev) ((_adapter *)rtw_netdev_priv(ndev))
+#endif
+
 static int cfg80211_rtw_scan(struct wiphy *wiphy
 	#if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 6, 0))
 	, struct net_device *ndev
@@ -1989,7 +2103,7 @@ static int cfg80211_rtw_scan(struct wiphy *wiphy
 	int i;
 	u8 _status = _FALSE;
 	int ret = 0;	
-	_adapter *padapter = wiphy_to_adapter(wiphy);
+	_adapter *padapter = rtw_wdev_op_adapter(request->wdev, ndev);
 	struct mlme_priv *pmlmepriv= &padapter->mlmepriv;
 	NDIS_802_11_SSID ssid[RTW_SSID_SCAN_AMOUNT];
 	struct rtw_ieee80211_channel ch[RTW_CHANNEL_SCAN_AMOUNT];
@@ -2063,7 +2177,7 @@ static int cfg80211_rtw_scan(struct wiphy *wiphy
 	#ifdef CONFIG_P2P
 	if( pwdinfo->driver_interface == DRIVER_CFG80211 )
 	{
-		if(ssids->ssid != NULL
+		if(request->n_ssids && ssids->ssid != NULL
 			&& _rtw_memcmp(ssids->ssid, "DIRECT-", 7)
 			&& rtw_get_p2p_ie((u8 *)request->ie, request->ie_len, NULL, NULL)
 		)
@@ -2199,7 +2313,8 @@ static int cfg80211_rtw_scan(struct wiphy *wiphy
 		}
 		_status = rtw_sitesurvey_cmd(padapter, ssid, RTW_SSID_SCAN_AMOUNT, ch, survey_times * 2);
 	} else {
-		_status = rtw_sitesurvey_cmd(padapter, ssid, RTW_SSID_SCAN_AMOUNT, NULL, 0);
+		/* honor the requested list (e.g. P2P social channels); i = channels parsed above */
+		_status = rtw_sitesurvey_cmd(padapter, ssid, RTW_SSID_SCAN_AMOUNT, ch, i);
 	}
 	_exit_critical_bh(&pmlmepriv->lock, &irqL);
 
@@ -2207,6 +2322,10 @@ static int cfg80211_rtw_scan(struct wiphy *wiphy
 	if(_status == _FALSE)
 	{
 		ret = -1;
+		/* nl80211 frees the request on error; don't keep a dangling pointer */
+		_enter_critical_bh(&pwdev_priv->scan_req_lock, &irqL);
+		pwdev_priv->scan_request = NULL;
+		_exit_critical_bh(&pwdev_priv->scan_req_lock, &irqL);
 	}
 
 check_need_indicate_scan_done:
@@ -2219,7 +2338,11 @@ exit:
 	
 }
 
-static int cfg80211_rtw_set_wiphy_params(struct wiphy *wiphy, u32 changed)
+static int cfg80211_rtw_set_wiphy_params(struct wiphy *wiphy,
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,17,0))
+	int radio_idx,
+#endif
+	u32 changed)
 {
 #if 0
 	struct iwm_priv *iwm = wiphy_to_iwm(wiphy);
@@ -2664,7 +2787,7 @@ static int cfg80211_rtw_connect(struct wiphy *wiphy, struct net_device *ndev,
 	//u8 matched_by_bssid=_FALSE;
 	//u8 matched_by_ssid=_FALSE;
 	u8 matched=_FALSE;
-	_adapter *padapter = wiphy_to_adapter(wiphy);
+	_adapter *padapter = rtw_netdev_priv(ndev);
 	struct mlme_priv *pmlmepriv = &padapter->mlmepriv;	
 	struct security_priv *psecuritypriv = &padapter->securitypriv;
 	_queue *queue = &pmlmepriv->scanned_queue;	
@@ -2701,6 +2824,12 @@ static int cfg80211_rtw_connect(struct wiphy *wiphy, struct net_device *ndev,
 		ret= -EPERM;
 		goto exit;
 	}
+
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+	ret = rtw_cfg80211_if2_sync_mode(wiphy, ndev, WIFI_STATION_STATE);
+	if (ret)
+		goto exit;
+#endif
 
 	if(check_fwstate(pmlmepriv, WIFI_AP_STATE)) {
 		ret = -EPERM;
@@ -2871,7 +3000,7 @@ exit:
 static int cfg80211_rtw_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 				   u16 reason_code)
 {
-	_adapter *padapter = wiphy_to_adapter(wiphy);
+	_adapter *padapter = rtw_netdev_priv(ndev);
 
 	DBG_871X(FUNC_NDEV_FMT"\n", FUNC_NDEV_ARG(ndev));
 
@@ -2885,9 +3014,8 @@ static int cfg80211_rtw_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 		
 		DBG_871X("%s...call rtw_indicate_disconnect\n", __FUNCTION__);
 		
-		padapter->mlmepriv.not_indic_disco = _TRUE;
+		/* cfg80211 needs the disconnect reported, else the next connect gets -EALREADY */
 		rtw_indicate_disconnect(padapter);
-		padapter->mlmepriv.not_indic_disco = _FALSE;
 		
 		rtw_free_assoc_resources(padapter, 1);
 	}
@@ -2898,6 +3026,9 @@ static int cfg80211_rtw_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 static int cfg80211_rtw_set_txpower(struct wiphy *wiphy,
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,8,0))
 	struct wireless_dev *wdev,
+#endif
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,17,0))
+	int radio_idx,
 #endif
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,36)) || defined(COMPAT_KERNEL_RELEASE)
 	enum nl80211_tx_power_setting type, int mbm)
@@ -2938,6 +3069,12 @@ static int cfg80211_rtw_set_txpower(struct wiphy *wiphy,
 static int cfg80211_rtw_get_txpower(struct wiphy *wiphy,
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,8,0))
 	struct wireless_dev *wdev,
+#endif
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,17,0))
+	int radio_idx,
+#endif
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0))
+	unsigned int link_id,
 #endif
 	int *dbm)
 {
@@ -2981,7 +3118,7 @@ static int cfg80211_rtw_set_pmksa(struct wiphy *wiphy,
 				  struct cfg80211_pmksa *pmksa)
 {
 	u8	index,blInserted = _FALSE;
-	_adapter	*padapter = wiphy_to_adapter(wiphy);
+	_adapter	*padapter = rtw_netdev_priv(netdev);
 	struct security_priv	*psecuritypriv = &padapter->securitypriv;
 	u8	strZeroMacAddress[ ETH_ALEN ] = { 0x00 };
 
@@ -3034,7 +3171,7 @@ static int cfg80211_rtw_del_pmksa(struct wiphy *wiphy,
 				  struct cfg80211_pmksa *pmksa)
 {
 	u8	index, bMatched = _FALSE;
-	_adapter	*padapter = wiphy_to_adapter(wiphy);
+	_adapter	*padapter = rtw_netdev_priv(netdev);
 	struct security_priv	*psecuritypriv = &padapter->securitypriv;
 
 	DBG_871X(FUNC_NDEV_FMT"\n", FUNC_NDEV_ARG(netdev));
@@ -3064,7 +3201,7 @@ static int cfg80211_rtw_del_pmksa(struct wiphy *wiphy,
 static int cfg80211_rtw_flush_pmksa(struct wiphy *wiphy,
 				    struct net_device *netdev)
 {
-	_adapter	*padapter = wiphy_to_adapter(wiphy);
+	_adapter	*padapter = rtw_netdev_priv(netdev);
 	struct security_priv	*psecuritypriv = &padapter->securitypriv;
 
 	DBG_871X(FUNC_NDEV_FMT"\n", FUNC_NDEV_ARG(netdev));
@@ -3095,8 +3232,12 @@ void rtw_cfg80211_indicate_sta_assoc(_adapter *padapter, u8 *pmgmt_frame, uint f
 		else // WIFI_REASSOCREQ
 			ie_offset = _REASOCREQ_IE_OFFSET_;
 	
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,0,0)
+		memset(&sinfo, 0, sizeof(sinfo));
+#else
 		sinfo.filled = 0;
 		sinfo.filled = STATION_INFO_ASSOC_REQ_IES;
+#endif
 		sinfo.assoc_req_ies = pmgmt_frame + WLAN_HDR_A3_LEN + ie_offset;
 		sinfo.assoc_req_ies_len = frame_len - WLAN_HDR_A3_LEN - ie_offset;
 		cfg80211_new_sta(ndev, GetAddr2Ptr(pmgmt_frame), &sinfo, GFP_ATOMIC);
@@ -3423,9 +3564,18 @@ static int rtw_cfg80211_add_monitor_if(_adapter *padapter, char *name, struct ne
 	}
 
 	mon_ndev->type = ARPHRD_IEEE80211_RADIOTAP;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,3,0)
+	strscpy(mon_ndev->name, name, IFNAMSIZ);
+#else
 	strncpy(mon_ndev->name, name, IFNAMSIZ);
 	mon_ndev->name[IFNAMSIZ - 1] = 0;
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,12,0)
+	mon_ndev->needs_free_netdev = true;
+	/* priv_destructor is set after registration: a failed register calls it, and out: frees mon_wdev itself */
+#else
 	mon_ndev->destructor = rtw_ndev_destructor;
+#endif
 	
 #if (LINUX_VERSION_CODE>=KERNEL_VERSION(2,6,29))
 	mon_ndev->netdev_ops = &rtw_cfg80211_monitor_if_ops;
@@ -3453,13 +3603,21 @@ static int rtw_cfg80211_add_monitor_if(_adapter *padapter, char *name, struct ne
 	mon_wdev->iftype = NL80211_IFTYPE_MONITOR;
 	mon_ndev->ieee80211_ptr = mon_wdev;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,12,0)
+	/* add_virtual_intf runs under the wiphy lock */
+	ret = cfg80211_register_netdevice(mon_ndev);
+#else
 	ret = register_netdevice(mon_ndev);
+#endif
 	if (ret) {
 		goto out;
 	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,12,0)
+	mon_ndev->priv_destructor = rtw_ndev_destructor;
+#endif
 
 	*ndev = pwdev_priv->pmon_ndev = mon_ndev;
-	_rtw_memcpy(pwdev_priv->ifname_mon, name, IFNAMSIZ+1);
+	_rtw_memcpy(pwdev_priv->ifname_mon, mon_ndev->name, IFNAMSIZ);
 
 out:
 	if (ret && mon_wdev) {
@@ -3475,6 +3633,91 @@ out:
 	return ret;
 }
 
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+/* if2's adapter and wdev outlive the group netdev: drop only the netdev and give if2 a fresh unregistered one, as after probe */
+static void rtw_if2_ndev_destructor(struct net_device *ndev)
+{
+	_adapter *if2 = (_adapter *)rtw_netdev_priv(ndev);
+
+	/* stale group netdev replaced by rtw_cfg80211_add_p2p_group_if: if2 already has a new one */
+	if (if2->pnetdev != ndev) {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4,12,0)
+		free_netdev(ndev);
+#endif
+		return;
+	}
+	if2->pnetdev = NULL;
+	if2->rtw_wdev->netdev = NULL;
+	rtw_if2_ndev_alloc(if2);	/* leaves if2->pnetdev NULL on ENOMEM */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4,12,0)
+	free_netdev(ndev);
+#endif
+}
+
+/* P2P group interface: register a netdev for the pre-allocated if2 (add_virtual_intf runs under RTNL and, on >= 5.12, the wiphy lock) */
+static int rtw_cfg80211_add_p2p_group_if(struct wiphy *wiphy, _adapter *primary, const char *name,
+	unsigned char name_assign_type, enum nl80211_iftype type, struct net_device **pndev)
+{
+	_adapter *if2 = adapter_to_dvobj(primary)->if2;
+	struct net_device *ndev;
+	int ret;
+
+	if (!if2 || !if2->rtw_wdev)
+		return -ENODEV;
+	/* stale group netdev (wpa_s deinit without DEL_INTERFACE): down, so drop it; its destructor runs after this add */
+	if (if2->pnetdev && if2->pnetdev->reg_state == NETREG_REGISTERED && !(if2->pnetdev->flags & IFF_UP)) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,12,0)
+		cfg80211_unregister_netdevice(if2->pnetdev);
+#else
+		unregister_netdevice(if2->pnetdev);
+#endif
+		if2->pnetdev = NULL;
+	}
+	/* registered, or still being torn down by a previous del */
+	if (if2->pnetdev && if2->pnetdev->reg_state != NETREG_UNINITIALIZED)
+		return -EBUSY;
+
+	/* cfg80211 state from a previous registration must not leak into this one */
+	_rtw_memset(if2->rtw_wdev, 0, sizeof(struct wireless_dev));
+	if2->rtw_wdev->wiphy = wiphy;
+	ndev = rtw_if2_ndev_alloc(if2);
+	if (!ndev)
+		return -ENOMEM;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,3,0)
+	strscpy(ndev->name, name, IFNAMSIZ);
+#else
+	strncpy(ndev->name, name, IFNAMSIZ);
+	ndev->name[IFNAMSIZ - 1] = 0;
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,1,0)
+	ndev->name_assign_type = name_assign_type;
+	/* derived MAC, not the hw one: else udev's 73-usb-net-by-mac.link renames p2p-0 to wlx46... */
+	ndev->addr_assign_type = NET_ADDR_SET;
+#endif
+	if2->rtw_wdev->iftype = type;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,12,0)
+	ndev->needs_free_netdev = true;
+	/* priv_destructor is set after registration: a failed register would call it; the unregistered ndev stays in if2->pnetdev for the next add */
+#else
+	ndev->destructor = rtw_if2_ndev_destructor;
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,12,0)
+	ret = cfg80211_register_netdevice(ndev);
+#else
+	ret = register_netdevice(ndev);
+#endif
+	if (ret)
+		return ret;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,12,0)
+	ndev->priv_destructor = rtw_if2_ndev_destructor;
+#endif
+	*pndev = ndev;
+	return 0;
+}
+#endif
+
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,6,0))
 static struct wireless_dev *
 #elif (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,38)) || defined(COMPAT_KERNEL_RELEASE)
@@ -3489,7 +3732,14 @@ static int
 	#else
 		char *name,
 	#endif
-		enum nl80211_iftype type, u32 *flags, struct vif_params *params)
+	#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4,1,0))
+		unsigned char name_assign_type,
+	#endif
+		enum nl80211_iftype type,
+	#if (LINUX_VERSION_CODE < KERNEL_VERSION(4,12,0))
+		u32 *flags,
+	#endif
+		struct vif_params *params)
 {
 	int ret = 0;
 	struct net_device* ndev = NULL;
@@ -3509,14 +3759,27 @@ static int
 		ret = rtw_cfg80211_add_monitor_if(padapter, (char *)name, &ndev);
 		break;
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,37)) || defined(COMPAT_KERNEL_RELEASE)
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+	case NL80211_IFTYPE_P2P_CLIENT:
+	case NL80211_IFTYPE_P2P_GO:
+		ret = rtw_cfg80211_add_p2p_group_if(wiphy, padapter, name,
+	#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4,1,0))
+			name_assign_type,
+	#else
+			0,
+	#endif
+			type, &ndev);
+		break;
+#endif
+
+#if ((LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,37)) || defined(COMPAT_KERNEL_RELEASE)) && !defined(CONFIG_RTW_P2P_GROUP_IFACE)
 	case NL80211_IFTYPE_P2P_CLIENT:
 #endif
 	case NL80211_IFTYPE_STATION:
 		ret = -ENODEV;
 		break;
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,37)) || defined(COMPAT_KERNEL_RELEASE)
+#if ((LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,37)) || defined(COMPAT_KERNEL_RELEASE)) && !defined(CONFIG_RTW_P2P_GROUP_IFACE)
 	case NL80211_IFTYPE_P2P_GO:
 #endif
 	case NL80211_IFTYPE_AP:
@@ -3555,8 +3818,21 @@ static int cfg80211_rtw_del_virtual_intf(struct wiphy *wiphy,
 
 	if (!ndev)
 		goto exit;
+	/* only what add_virtual_intf created: never the primary netdev */
+	if (ndev != pwdev_priv->pmon_ndev
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+	    && !(adapter_to_dvobj(pwdev_priv->padapter)->if2 &&
+		 ndev == adapter_to_dvobj(pwdev_priv->padapter)->if2->pnetdev)
+#endif
+	   )
+		return -EOPNOTSUPP;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,12,0)
+	/* del_virtual_intf runs under the wiphy lock */
+	cfg80211_unregister_netdevice(ndev);
+#else
 	unregister_netdevice(ndev);
+#endif
 
 	if (ndev == pwdev_priv->pmon_ndev) {
 		pwdev_priv->pmon_ndev = NULL;
@@ -3623,7 +3899,12 @@ static int rtw_add_beacon(_adapter *adapter, const u8 *head, size_t head_len, co
 			DBG_8192C("got p2p_ie, len=%d\n", p2p_ielen);
 			got_p2p_ie = _TRUE;
 		
-			if(rtw_p2p_chk_state(pwdinfo, P2P_STATE_NONE))
+			if(rtw_p2p_chk_state(pwdinfo, P2P_STATE_NONE)
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+				/* if2 GO: rtw_p2p_enable refuses it while the primary is the P2P device, so take the GO role below */
+				&& adapter->adapter_type != SECONDARY_ADAPTER
+#endif
+			)
 			{			
 				DBG_8192C("Enable P2P function for the first time\n");
 				rtw_p2p_enable(adapter, P2P_ROLE_GO);
@@ -3678,7 +3959,7 @@ static int	cfg80211_rtw_add_beacon(struct wiphy *wiphy, struct net_device *ndev,
 			      struct beacon_parameters *info)
 {
 	int ret=0;
-	_adapter *adapter = wiphy_to_adapter(wiphy);
+	_adapter *adapter = rtw_netdev_priv(ndev);
 
 	DBG_871X(FUNC_NDEV_FMT"\n", FUNC_NDEV_ARG(ndev));
 	ret = rtw_add_beacon(adapter, info->head, info->head_len, info->tail, info->tail_len);
@@ -3689,7 +3970,7 @@ static int	cfg80211_rtw_add_beacon(struct wiphy *wiphy, struct net_device *ndev,
 static int	cfg80211_rtw_set_beacon(struct wiphy *wiphy, struct net_device *ndev,
 			      struct beacon_parameters *info)
 {
-	_adapter *padapter = wiphy_to_adapter(wiphy);	
+	_adapter *padapter = rtw_netdev_priv(ndev);	
 	struct mlme_ext_priv	*pmlmeext = &(padapter->mlmeextpriv);
 	
 	DBG_871X(FUNC_NDEV_FMT"\n", FUNC_NDEV_ARG(ndev));
@@ -3708,17 +3989,33 @@ static int	cfg80211_rtw_del_beacon(struct wiphy *wiphy, struct net_device *ndev)
 	return 0;
 }
 #else
+/* Upstream hostapd hands the GO's P2P/WPS IEs over here; before, only the Android private cmd set them, so beacons/probe responses lacked the P2P IE. */
+static void rtw_cfg80211_set_ap_wpsp2pie(struct net_device *ndev, const struct cfg80211_beacon_data *b)
+{
+	rtw_cfg80211_set_mgnt_wpsp2pie(ndev, (char *)b->beacon_ies, b->beacon_ies_len, 0x1);
+	rtw_cfg80211_set_mgnt_wpsp2pie(ndev, (char *)b->proberesp_ies, b->proberesp_ies_len, 0x2);
+	rtw_cfg80211_set_mgnt_wpsp2pie(ndev, (char *)b->assocresp_ies, b->assocresp_ies_len, 0x4);
+}
+
 static int cfg80211_rtw_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 								struct cfg80211_ap_settings *settings)
 {
 	int ret = 0;
-	_adapter *adapter = wiphy_to_adapter(wiphy);
+	_adapter *adapter = rtw_netdev_priv(ndev);
 	
 	DBG_871X(FUNC_NDEV_FMT" hidden_ssid:%d, auth_type:%d\n", FUNC_NDEV_ARG(ndev),
 		settings->hidden_ssid, settings->auth_type);
 
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+	ret = rtw_cfg80211_if2_sync_mode(wiphy, ndev, WIFI_AP_STATE);
+	if (ret)
+		return ret;
+#endif
+
 	ret = rtw_add_beacon(adapter, settings->beacon.head, settings->beacon.head_len,
 		settings->beacon.tail, settings->beacon.tail_len);
+	if (ret == 0)
+		rtw_cfg80211_set_ap_wpsp2pie(ndev, &settings->beacon);
 
 	adapter->mlmeextpriv.mlmext_info.hidden_ssid_mode = settings->hidden_ssid;
 	
@@ -3746,28 +4043,50 @@ static int cfg80211_rtw_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 }
 
 static int cfg80211_rtw_change_beacon(struct wiphy *wiphy, struct net_device *ndev,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,7,0)
+                                struct cfg80211_ap_update *ap_update)
+#else
                                 struct cfg80211_beacon_data *info)
+#endif
 {
 	int ret = 0;
-	_adapter *adapter = wiphy_to_adapter(wiphy);
+	_adapter *adapter = rtw_netdev_priv(ndev);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,7,0)
+	struct cfg80211_beacon_data *info = &ap_update->beacon;
+#endif
 
 	DBG_871X(FUNC_NDEV_FMT"\n", FUNC_NDEV_ARG(ndev));
 
 	ret = rtw_add_beacon(adapter, info->head, info->head_len, info->tail, info->tail_len);
+	if (ret == 0)
+		rtw_cfg80211_set_ap_wpsp2pie(ndev, info);
 
 	return ret;
 }
 
-static int cfg80211_rtw_stop_ap(struct wiphy *wiphy, struct net_device *ndev)
+static int cfg80211_rtw_stop_ap(struct wiphy *wiphy, struct net_device *ndev
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,19,2)
+	, unsigned int link_id
+#endif
+	)
 {
 	DBG_871X(FUNC_NDEV_FMT"\n", FUNC_NDEV_ARG(ndev));
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+	if (((_adapter *)rtw_netdev_priv(ndev))->adapter_type == SECONDARY_ADAPTER)
+		rtw_if2_group_reset((_adapter *)rtw_netdev_priv(ndev));
+#endif
 	return 0;
 }
 
 #endif //(LINUX_VERSION_CODE < KERNEL_VERSION(3,4,0))
 
 static int	cfg80211_rtw_add_station(struct wiphy *wiphy, struct net_device *ndev,
-			       u8 *mac, struct station_parameters *params)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3,16,0)
+			       const u8 *mac,
+#else
+			       u8 *mac,
+#endif
+			       struct station_parameters *params)
 {
 	DBG_871X(FUNC_NDEV_FMT"\n", FUNC_NDEV_ARG(ndev));
 	
@@ -3775,12 +4094,19 @@ static int	cfg80211_rtw_add_station(struct wiphy *wiphy, struct net_device *ndev
 }
 
 static int	cfg80211_rtw_del_station(struct wiphy *wiphy, struct net_device *ndev,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3,19,0)
+			       struct station_del_parameters *params)
+#else
 			       u8 *mac)
+#endif
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3,19,0)
+	const u8 *mac = params->mac;
+#endif
 	int ret=0;	
 	_irqL irqL;
 	_list	*phead, *plist;
-	u8 updated;
+	u8 updated = _FALSE;
 	struct sta_info *psta = NULL;
 	_adapter *padapter = (_adapter *)rtw_netdev_priv(ndev);
 	struct mlme_priv *pmlmepriv = &(padapter->mlmepriv);
@@ -3795,7 +4121,8 @@ static int	cfg80211_rtw_del_station(struct wiphy *wiphy, struct net_device *ndev
 	}
 
 
-	if(!mac)
+	/* nl80211 passes ff:ff:ff:ff:ff:ff (hostapd/wpa_s AP teardown) to mean all stations */
+	if(!mac || is_broadcast_ether_addr(mac))
 	{
 		DBG_8192C("flush all sta, and cam_entry\n");
 
@@ -3809,12 +4136,6 @@ static int	cfg80211_rtw_del_station(struct wiphy *wiphy, struct net_device *ndev
 
 	DBG_8192C("free sta macaddr =" MAC_FMT "\n", MAC_ARG(mac));
 
-	if (mac[0] == 0xff && mac[1] == 0xff &&
-	    mac[2] == 0xff && mac[3] == 0xff &&
-	    mac[4] == 0xff && mac[5] == 0xff) 
-	{
-		return -EINVAL;	
-	}
 
 
 	_enter_critical_bh(&pstapriv->asoc_list_lock, &irqL);
@@ -3866,7 +4187,12 @@ static int	cfg80211_rtw_del_station(struct wiphy *wiphy, struct net_device *ndev
 }
 
 static int	cfg80211_rtw_change_station(struct wiphy *wiphy, struct net_device *ndev,
-				  u8 *mac, struct station_parameters *params)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3,16,0)
+			       const u8 *mac,
+#else
+			       u8 *mac,
+#endif
+			       struct station_parameters *params)
 {
 	DBG_871X(FUNC_NDEV_FMT"\n", FUNC_NDEV_ARG(ndev));
 	
@@ -4278,7 +4604,7 @@ static s32 cfg80211_rtw_remain_on_channel(struct wiphy *wiphy,
 	unsigned int duration, u64 *cookie)
 {
 	s32 err = 0;
-	_adapter *padapter = wiphy_to_adapter(wiphy);
+	_adapter *padapter = rtw_wdev_op_adapter(wdev, ndev);
 	struct rtw_wdev_priv *pwdev_priv = wdev_to_priv(padapter->rtw_wdev);
 	struct mlme_ext_priv *pmlmeext = &padapter->mlmeextpriv;
 	struct wifidirect_info *pwdinfo = &padapter->wdinfo;
@@ -4439,7 +4765,7 @@ static s32 cfg80211_rtw_cancel_remain_on_channel(struct wiphy *wiphy,
 	u64 cookie)
 {
 	s32 err = 0;
-	_adapter *padapter = wiphy_to_adapter(wiphy);
+	_adapter *padapter = rtw_wdev_op_adapter(wdev, ndev);
 	struct rtw_wdev_priv *pwdev_priv = wdev_to_priv(padapter->rtw_wdev);
 	struct wifidirect_info *pwdinfo = &padapter->wdinfo;
 	struct pwrctrl_priv *pwrpriv = &padapter->pwrctrlpriv;
@@ -4650,6 +4976,9 @@ static int cfg80211_rtw_mgmt_tx(struct wiphy *wiphy,
 #else
 	struct net_device *ndev,
 #endif
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,14,0))
+	struct cfg80211_mgmt_tx_params *params,
+#else
 	struct ieee80211_channel *chan,
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,38)) || defined(COMPAT_KERNEL_RELEASE)
 	bool offchan,
@@ -4670,16 +4999,23 @@ static int cfg80211_rtw_mgmt_tx(struct wiphy *wiphy,
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,3,0))
 	bool dont_wait_for_ack,
 #endif
+#endif /* 3.14 */
 	u64 *cookie)
 {
-	_adapter *padapter = (_adapter *)wiphy_to_adapter(wiphy);
+	_adapter *padapter = rtw_wdev_op_adapter(wdev, ndev);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,14,0))
+	struct ieee80211_channel *chan = params->chan;
+	const u8 *buf = params->buf;
+	size_t len = params->len;
+#endif
 	struct rtw_wdev_priv *pwdev_priv = wdev_to_priv(padapter->rtw_wdev);
 	int ret = 0;
 	int tx_ret;
 	u32 dump_limit = RTW_MAX_MGMT_TX_CNT;
 	u32 dump_cnt = 0;
 	bool ack = _TRUE;
-	u8 tx_ch = (u8)ieee80211_frequency_to_channel(chan->center_freq);
+	/* chan is NULL when userspace sends on the current channel */
+	u8 tx_ch = chan ? (u8)ieee80211_frequency_to_channel(chan->center_freq) : rtw_get_oper_ch(padapter);
 	u8 category, action;
 	int type = (-1);
 	u32 start = rtw_get_current_time();
@@ -4771,7 +5107,7 @@ static void cfg80211_rtw_mgmt_frame_register(struct wiphy *wiphy,
 #endif
 	u16 frame_type, bool reg)
 {
-	_adapter *adapter = wiphy_to_adapter(wiphy);
+	_adapter *adapter = rtw_wdev_op_adapter(wdev, ndev);
 
 #ifdef CONFIG_DEBUG_CFG80211
 	DBG_871X(FUNC_ADPT_FMT" frame_type:%x, reg:%d\n", FUNC_ADPT_ARG(adapter),
@@ -5292,6 +5628,21 @@ void rtw_cfg80211_init_wiphy(_adapter *padapter)
 	}
 }
 
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+/* the P2P group runs on if2 (port1); MONITOR is a software iftype and must not be listed */
+static const struct ieee80211_iface_limit rtw_limits[] = {
+	{ .max = 1, .types = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_ADHOC) | BIT(NL80211_IFTYPE_AP) },
+	{ .max = 1, .types = BIT(NL80211_IFTYPE_P2P_GO) | BIT(NL80211_IFTYPE_P2P_CLIENT) },
+};
+
+static const struct ieee80211_iface_combination rtw_combinations = {
+	.limits = rtw_limits,
+	.n_limits = ARRAY_SIZE(rtw_limits),
+	.max_interfaces = 2,
+	.num_different_channels = 1,
+};
+#endif
+
 /*
 struct ieee80211_iface_limit rtw_limits[] = {
 	{ .max = 1, .types = BIT(NL80211_IFTYPE_STATION)
@@ -5350,17 +5701,18 @@ static void rtw_cfg80211_preinit_wiphy(_adapter *padapter, struct wiphy *wiphy)
 	wiphy->software_iftypes |= BIT(NL80211_IFTYPE_MONITOR);
 #endif
 
-	/*
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
 	wiphy->iface_combinations = &rtw_combinations;
 	wiphy->n_iface_combinations = 1;
-	*/
+#endif
 
 	wiphy->cipher_suites = rtw_cipher_suites;
 	wiphy->n_cipher_suites = ARRAY_SIZE(rtw_cipher_suites);
 
 	/* if (padapter->registrypriv.wireless_mode & WIRELESS_11G) */
 		wiphy->bands[IEEE80211_BAND_2GHZ] = rtw_spt_band_alloc(IEEE80211_BAND_2GHZ);
-	/* if (padapter->registrypriv.wireless_mode & WIRELESS_11A) */
+	/* RTL8192CU/8188CU are 2.4 GHz only; rtw_wdev_free handles a NULL band */
+	if (padapter->registrypriv.wireless_mode & WIRELESS_11A)
 		wiphy->bands[IEEE80211_BAND_5GHZ] = rtw_spt_band_alloc(IEEE80211_BAND_5GHZ);
 	
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,38) && LINUX_VERSION_CODE < KERNEL_VERSION(3,0,0))
@@ -5413,8 +5765,7 @@ int rtw_wdev_alloc(_adapter *padapter, struct device *dev)
 	}
 	wdev->wiphy = wiphy;
 	wdev->netdev = pnetdev;
-	//wdev->iftype = NL80211_IFTYPE_STATION;
-	wdev->iftype = NL80211_IFTYPE_MONITOR; // for rtw_setopmode_cmd() in cfg80211_rtw_change_iface()
+	wdev->iftype = NL80211_IFTYPE_STATION;
 	padapter->rtw_wdev = wdev;
 	pnetdev->ieee80211_ptr = wdev;
 
@@ -5456,6 +5807,23 @@ exit:
 	
 }
 
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+/* wdev for if2 on if1's wiphy; no wiphy of its own, so free it with rtw_mfree only */
+int rtw_wdev_alloc_vif(_adapter *padapter, struct wiphy *wiphy)
+{
+	struct wireless_dev *wdev = (struct wireless_dev *)rtw_zmalloc(sizeof(struct wireless_dev));
+
+	padapter->rtw_wdev = wdev;
+	if (!wdev)
+		return -ENOMEM;
+	wdev->wiphy = wiphy;
+	wdev->netdev = padapter->pnetdev;
+	wdev->iftype = NL80211_IFTYPE_STATION;
+	padapter->pnetdev->ieee80211_ptr = wdev;
+	return 0;
+}
+#endif
+
 void rtw_wdev_free(struct wireless_dev *wdev)
 {
 	struct rtw_wdev_priv *pwdev_priv;
@@ -5486,7 +5854,7 @@ void rtw_wdev_unregister(struct wireless_dev *wdev)
 
 	pwdev_priv = wdev_to_priv(wdev);
 
-	rtw_cfg80211_indicate_scan_done(pwdev_priv, _TRUE);
+	rtw_cfg80211_indicate_scan_done(pwdev_priv->padapter, _TRUE);
 
 	if (pwdev_priv->pmon_ndev) {
 		DBG_8192C("%s, unregister monitor interface\n", __func__);

@@ -33,6 +33,7 @@
 #include <recv_osdep.h>
 #include <hal_intf.h>
 #include <rtw_ioctl.h>
+#include <rtw_ioctl_set.h>
 #include <rtw_version.h>
 
 #ifdef CONFIG_USB_HCI
@@ -1118,7 +1119,7 @@ struct net_device *rtw_init_netdev(_adapter *old_padapter)
 #endif
 	//pnetdev->tx_timeout = NULL;
 	pnetdev->watchdog_timeo = HZ*3; /* 3 second timeout */
-#ifdef CONFIG_WIRELESS_EXT
+#if defined(CONFIG_WIRELESS_EXT) && !defined(CONFIG_IOCTL_CFG80211)
 	pnetdev->wireless_handlers = (struct iw_handler_def *)&rtw_handlers_def;
 #endif
 
@@ -1139,7 +1140,12 @@ void rtw_unregister_netdevs(struct dvobj_priv *dvobj)
 	int i;
 	_adapter *padapter = NULL;
 
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+	/* if2's netdev sits on if1's wiphy: drop it before wiphy_unregister */
+	for (i = dvobj->iface_nums - 1; i >= 0; i--) {
+#else
 	for (i=0;i<dvobj->iface_nums;i++) {
+#endif
 		struct net_device *pnetdev = NULL;
 
 		padapter = dvobj->padapters[i];
@@ -1149,12 +1155,16 @@ void rtw_unregister_netdevs(struct dvobj_priv *dvobj)
 
 		pnetdev = padapter->pnetdev;
 
-		if((padapter->DriverState != DRIVER_DISAPPEAR) && pnetdev) {
+		if((padapter->DriverState != DRIVER_DISAPPEAR) && pnetdev
+			&& pnetdev->reg_state == NETREG_REGISTERED) {
 			unregister_netdev(pnetdev); //will call netdev_close()
 			rtw_proc_remove_one(pnetdev);
 		}
 
 		#ifdef CONFIG_IOCTL_CFG80211
+		#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+		if (padapter->iface_id == IFACE_ID0) /* only if1 owns a wiphy */
+		#endif
 		rtw_wdev_unregister(padapter->rtw_wdev);
 		#endif
 	}
@@ -2024,7 +2034,7 @@ void rtw_drv_del_vir_ifaces(_adapter *primary_padapter)
 }
 #endif //CONFIG_MULTI_VIR_IFACES
 
-int _netdev_if2_open(struct net_device *pnetdev)
+static int _netdev_if2_open(struct net_device *pnetdev)
 {
 	_adapter *padapter = (_adapter *)rtw_netdev_priv(pnetdev);
 	_adapter *primary_padapter = padapter->pbuddy_adapter;
@@ -2131,9 +2141,25 @@ static int netdev_if2_close(struct net_device *pnetdev)
 	rtw_scan_abort(padapter);
 	wdev_to_priv(padapter->rtw_wdev)->bandroid_scan = _FALSE;
 #endif
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+	rtw_if2_group_reset(padapter);	/* ndo_stop runs on del_virtual_intf (dev_close) and on unregister */
+#endif
 
 	return 0;
 }
+
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+/* group ended: back to idle STATION/no-link, else the primary's CONCURRENT_MODE buddy checks still see a live AP/GO. Runs under RTNL (and the wiphy lock from stop_ap): enqueues cmds only */
+void rtw_if2_group_reset(_adapter *if2)
+{
+#ifdef CONFIG_P2P
+	rtw_p2p_enable(if2, P2P_ROLE_DISABLE);	/* stops if2's P2P timers */
+#endif
+	rtw_set_802_11_infrastructure_mode(if2, Ndis802_11Infrastructure);	/* stop_ap_mode (sta flush/free), free assoc, fwstate=STATION */
+	rtw_disassoc_cmd(if2, 0, _TRUE);	/* disconnect_hdl: port1 BCN func off, BSSID null, mlmeinfo NULL */
+	rtw_setopmode_cmd(if2, Ndis802_11AutoUnknown);	/* port1 MSR NOLINK, TX beacon and TSF1 update off */
+}
+#endif
 
 #if (LINUX_VERSION_CODE>=KERNEL_VERSION(2,6,29))
 static const struct net_device_ops rtw_netdev_if2_ops = {
@@ -2147,6 +2173,27 @@ static const struct net_device_ops rtw_netdev_if2_ops = {
 	.ndo_select_queue	= rtw_select_queue,
 #endif
 };
+#endif
+
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+/* if2's netdev for add_virtual_intf: the unregistered probe one, else a fresh one (a netdev can't be re-registered) */
+struct net_device *rtw_if2_ndev_alloc(_adapter *if2)
+{
+	struct net_device *ndev = if2->pnetdev ? if2->pnetdev : rtw_init_netdev(if2);
+
+	if (!ndev)
+		return NULL;
+	ndev->netdev_ops = &rtw_netdev_if2_ops;
+	ndev->ieee80211_ptr = if2->rtw_wdev;
+	if2->rtw_wdev->netdev = ndev;
+	SET_NETDEV_DEV(ndev, dvobj_to_dev(adapter_to_dvobj(if2)));
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,15,0))
+	eth_hw_addr_set(ndev, if2->eeprompriv.mac_addr);
+#else
+	_rtw_memcpy(ndev->dev_addr, if2->eeprompriv.mac_addr, ETH_ALEN);
+#endif
+	return ndev;
+}
 #endif
 
 _adapter *rtw_drv_if2_init(_adapter *primary_padapter, void (*set_intf_ops)(struct _io_ops *pops))
@@ -2202,7 +2249,10 @@ _adapter *rtw_drv_if2_init(_adapter *primary_padapter, void (*set_intf_ops)(stru
 	pdvobjpriv->padapters[pdvobjpriv->iface_nums++] = padapter;
 
 	SET_NETDEV_DEV(pnetdev, dvobj_to_dev(pdvobjpriv));
-	#ifdef CONFIG_IOCTL_CFG80211
+	#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+	rtw_wdev_alloc_vif(padapter, primary_padapter->rtw_wdev->wiphy);
+	padapter->wdinfo.driver_interface = DRIVER_CFG80211;	/* else set only by rtw_p2p_enable, which if2 never gets */
+	#elif defined(CONFIG_IOCTL_CFG80211)
 	rtw_wdev_alloc(padapter, dvobj_to_dev(pdvobjpriv));
 	#endif //CONFIG_IOCTL_CFG80211
 
@@ -2306,13 +2356,21 @@ void rtw_drv_if2_free(_adapter *if2)
 
 	pnetdev = padapter->pnetdev;
 
-#ifdef CONFIG_IOCTL_CFG80211
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+	/* the wiphy is if1's and is already gone; free only the wdev */
+	rtw_mfree((u8 *)padapter->rtw_wdev, sizeof(struct wireless_dev));
+#elif defined(CONFIG_IOCTL_CFG80211)
 	rtw_wdev_free(padapter->rtw_wdev);
 #endif /* CONFIG_IOCTL_CFG80211 */
 
 
 	rtw_free_drv_sw(padapter);
 
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+	if (!pnetdev) /* del_virtual_intf freed the netdev and left the adapter */
+		rtw_vmfree((u8 *)padapter, sizeof(_adapter));
+	else
+#endif
 	rtw_free_netdev(pnetdev);
 
 }
@@ -2402,7 +2460,11 @@ static int _rtw_drv_register_netdev(_adapter *padapter, char *name)
 	/* alloc netdev name */
 	rtw_init_netdev_name(pnetdev, name);
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,15,0))
+	eth_hw_addr_set(pnetdev, padapter->eeprompriv.mac_addr);
+#else
 	_rtw_memcpy(pnetdev->dev_addr, padapter->eeprompriv.mac_addr, ETH_ALEN);
+#endif
 
 	/* Tell the network stack we exist */
 	if (register_netdev(pnetdev) != 0) {
@@ -2442,6 +2504,10 @@ int rtw_drv_register_netdev(_adapter *if1)
 			{
 				char *name;
 
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+				if(padapter->iface_id == IFACE_ID1)
+					continue; /* registered by add_virtual_intf */
+#endif
 				if(padapter->iface_id == IFACE_ID0)
 					name = if1->registrypriv.ifname;
 				else if(padapter->iface_id == IFACE_ID1)
@@ -2539,7 +2605,7 @@ netdev_open_normal_process:
 	#ifdef CONFIG_CONCURRENT_MODE
 	{
 		_adapter *sec_adapter = padapter->pbuddy_adapter;
-		if(sec_adapter && (sec_adapter->bup == _FALSE || sec_adapter->hw_init_completed == _FALSE))
+		if(sec_adapter && sec_adapter->pnetdev && (sec_adapter->bup == _FALSE || sec_adapter->hw_init_completed == _FALSE))
 			_netdev_if2_open(sec_adapter->pnetdev);
 	}
 	#endif
@@ -2747,7 +2813,6 @@ static int netdev_close(struct net_device *pnetdev)
 #ifdef CONFIG_IOCTL_CFG80211
 	rtw_scan_abort(padapter);
 	wdev_to_priv(padapter->rtw_wdev)->bandroid_scan = _FALSE;
-	padapter->rtw_wdev->iftype = NL80211_IFTYPE_MONITOR; //set this at the end
 #endif //CONFIG_IOCTL_CFG80211
 
 	RT_TRACE(_module_os_intfs_c_,_drv_info_,("-871x_drv - drv_close\n"));
@@ -2764,6 +2829,9 @@ void rtw_ndev_destructor(struct net_device *ndev)
 	if (ndev->ieee80211_ptr)
 		rtw_mfree((u8 *)ndev->ieee80211_ptr, sizeof(struct wireless_dev));
 #endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4,12,0)
+	/* 4.12+: needs_free_netdev makes the core call free_netdev() after priv_destructor */
 	free_netdev(ndev);
+#endif
 }
 

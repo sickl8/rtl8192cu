@@ -1161,6 +1161,11 @@ extern void wifi_pm_power(int on);
 static script_item_u item;
 #endif
 
+#ifndef CONFIG_IOCTL_CFG80211
+/* cfg80211 sets DEVTYPE=wlan itself; WEXT-only needs it so NetworkManager sees a wifi device */
+static struct device_type wlan_type = { .name = "wlan" };
+#endif
+
 _adapter *rtw_usb_if1_init(struct dvobj_priv *dvobj,
 	struct usb_interface *pusb_intf, const struct usb_device_id *pdid)
 {
@@ -1200,6 +1205,9 @@ _adapter *rtw_usb_if1_init(struct dvobj_priv *dvobj,
 		goto free_adapter;
 	}
 	SET_NETDEV_DEV(pnetdev, dvobj_to_dev(dvobj));
+#ifndef CONFIG_IOCTL_CFG80211
+	SET_NETDEV_DEVTYPE(pnetdev, &wlan_type);
+#endif
 	padapter = rtw_netdev_priv(pnetdev);
 
 	//step 2. hook HalFunc, allocate HalData

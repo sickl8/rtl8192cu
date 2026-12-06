@@ -140,6 +140,11 @@ struct _io_ops;
 _adapter *rtw_drv_if2_init(_adapter *primary_padapter, void (*set_intf_ops)(struct _io_ops *pops));
 void rtw_drv_if2_free(_adapter *if2);
 void rtw_drv_if2_stop(_adapter *if2);
+int netdev_if2_open(struct net_device *pnetdev);
+#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+struct net_device *rtw_if2_ndev_alloc(_adapter *if2);
+void rtw_if2_group_reset(_adapter *if2);
+#endif
 #ifdef CONFIG_MULTI_VIR_IFACES
 struct dvobj_priv;
 _adapter *rtw_drv_add_vir_if(_adapter *primary_padapter, void (*set_intf_ops)(struct _io_ops *pops));

@@ -3595,13 +3595,15 @@ sint xmitframe_enqueue_for_sleeping_sta(_adapter *padapter, struct xmit_frame *p
 
 			if(((psta->has_legacy_ac) && (!wmmps_ac)) ||((!psta->has_legacy_ac)&&(wmmps_ac)))
 			{
+				u8 update_tim = !(pstapriv->tim_bitmap & BIT(psta->aid));
+
 				pstapriv->tim_bitmap |= BIT(psta->aid);
 
 				//DBG_871X("enqueue, sq_len=%d, tim=%x\n", psta->sleepq_len, pstapriv->tim_bitmap);
 
-				if(psta->sleepq_len==1)
+				// update on every 0->1 TIM transition (as rtl8723bs), not only at sleepq_len==1
+				if(update_tim)
 				{
-					//DBG_871X("sleepq_len==1, update BCNTIM\n");
 					//upate BCN for TIM IE
 					update_beacon(padapter, _TIM_IE_, NULL, _FALSE);
 				}

@@ -60,6 +60,9 @@ _func_enter_;
 
 	pmlmepriv->pscanned = NULL;
 	pmlmepriv->fw_state = 0;
+#ifdef CONFIG_IOCTL_CFG80211
+	pmlmepriv->fw_state = WIFI_STATION_STATE; // cfg80211 starts the wdev as STATION and skips change_iface for it
+#endif
 	pmlmepriv->cur_network.network.InfrastructureMode = Ndis802_11AutoUnknown;
 	pmlmepriv->scan_mode=SCAN_ACTIVE;// 1: active, 0: pasive. Maybe someday we should rename this varable to "active_mode" (Jeff)
 
@@ -2383,11 +2386,6 @@ _func_enter_;
 	{
 		rtw_indicate_disconnect(adapter);
 		free_scanqueue(pmlmepriv);//???
-
-#ifdef CONFIG_IOCTL_CFG80211
-		//indicate disconnect for the case that join_timeout and check_fwstate != FW_LINKED
-		rtw_cfg80211_indicate_disconnect(adapter);
-#endif //CONFIG_IOCTL_CFG80211
 
  	}
 

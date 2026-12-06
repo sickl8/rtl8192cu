@@ -1032,7 +1032,7 @@ _func_exit_;
 /*
 	ask FW to Reset sync register at Beacon early interrupt
 */
-u8 rtl8192c_reset_tsf(_adapter *padapter, u8 reset_port )
+static u8 rtl8192c_reset_tsf(_adapter *padapter, u8 reset_port )
 {	
 	u8	buf[2];
 	u8	res=_SUCCESS;

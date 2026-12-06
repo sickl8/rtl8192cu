@@ -31,13 +31,18 @@
 
 #define PLATFORM_LINUX	1
 
-//#define CONFIG_IOCTL_CFG80211 1
+#define CONFIG_IOCTL_CFG80211 1
 #ifdef CONFIG_IOCTL_CFG80211
-	//#define RTW_USE_CFG80211_STA_EVENT /* Indecate new sta asoc through cfg80211_new_sta */
+	#define RTW_USE_CFG80211_STA_EVENT /* Indecate new sta asoc through cfg80211_new_sta */
 	#define CONFIG_CFG80211_FORCE_COMPATIBLE_2_6_37_UNDER
 	//#define CONFIG_DEBUG_CFG80211 1
 	//#define CONFIG_DRV_ISSUE_PROV_REQ // IOT FOR S2
 	#define CONFIG_SET_SCAN_DENY_TIMER
+	/* P2P group on its own netdev: if2 shares if1's wiphy, netdev added by add_virtual_intf */
+	#define CONFIG_RTW_P2P_GROUP_IFACE 1
+	#ifdef CONFIG_RTW_P2P_GROUP_IFACE
+		#define CONFIG_CONCURRENT_MODE 1
+	#endif
 #endif
 
 /*

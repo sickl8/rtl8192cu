@@ -3608,9 +3608,19 @@ _func_enter_;
 _func_exit_;
 }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 15, 0)
 static void ro_ch_timer_process (void *FunctionContext)
+#else
+static void ro_ch_timer_process(struct timer_list *t)
+#endif
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 15, 0)
 	_adapter *adapter = (_adapter *)FunctionContext;
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
+	_adapter *adapter = timer_container_of(adapter, t, cfg80211_wdinfo.remain_on_ch_timer);
+#else
+	_adapter *adapter = from_timer(adapter, t, cfg80211_wdinfo.remain_on_ch_timer);
+#endif
 	struct rtw_wdev_priv *pwdev_priv = wdev_to_priv(adapter->rtw_wdev);
 
 	//printk("%s \n", __FUNCTION__);
@@ -4382,7 +4392,11 @@ void rtw_init_cfg80211_wifidirect_info( _adapter*	padapter)
 
 	_rtw_memset(pcfg80211_wdinfo, 0x00, sizeof(struct cfg80211_wifidirect_info) );
 	
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 15, 0)
 	_init_timer( &pcfg80211_wdinfo->remain_on_ch_timer, padapter->pnetdev, ro_ch_timer_process, padapter );
+#else
+	timer_setup(&pcfg80211_wdinfo->remain_on_ch_timer, ro_ch_timer_process, 0);
+#endif
 }
 #endif //CONFIG_IOCTL_CFG80211	
 
@@ -4875,9 +4889,9 @@ static void find_phase_timer_process(struct timer_list *t)
 
 #ifdef CONFIG_CONCURRENT_MODE
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 15, 0)
-void ap_p2p_switch_timer_process (void *FunctionContext)
+static void ap_p2p_switch_timer_process (void *FunctionContext)
 #else
-void ap_p2p_switch_timer_process(struct timer_list *t)
+static void ap_p2p_switch_timer_process(struct timer_list *t)
 #endif
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 15, 0)
@@ -5358,7 +5372,7 @@ int rtw_p2p_enable(_adapter *padapter, enum P2P_ROLE role)
                         reset_ch_sitesurvey_timer_process2( padapter );
 #else
                         reset_ch_sitesurvey_timer_process(&padapter->wdinfo.reset_ch_sitesurvey);
-                        reset_ch_sitesurvey_timer_process(&padapter->wdinfo.reset_ch_sitesurvey2);
+                        reset_ch_sitesurvey_timer_process2(&padapter->wdinfo.reset_ch_sitesurvey2);
 #endif
 			#ifdef CONFIG_CONCURRENT_MODE			
 			del_timer( &pwdinfo->ap_p2p_switch_timer);

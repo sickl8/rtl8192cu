@@ -1495,6 +1495,9 @@ __inline static unsigned char _cancel_timer_ex(_timer *ptimer)
 	return bcancelled;
 #endif
 }
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0))
+#define _cancel_timer_ex del_timer // the 6.15 rename missed the cfg80211 callers
+#endif
 
 #ifdef PLATFORM_FREEBSD
 static __inline void thread_enter(void *context);
