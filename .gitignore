@@ -1,1 +1,15 @@
 */.git
+.cache
+build
+*.mod.c
+*.mod
+*.o
+*.d
+.*.cmd
+*.ko
+*~
+.tmp_versions
+Module.symvers
+Module.markers
+modules.order
+compile_commands*.json
